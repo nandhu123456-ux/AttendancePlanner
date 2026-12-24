@@ -186,7 +186,7 @@ def login_complete(data: CaptchaLoginRequest):
     get_database().users.update_one(
         {"student_id": entry["username"]},
         {"$set": {"username": entry["username"], "encryptedPassword": encrypt_password(entry["password"]), "encryptionVersion": ENCRYPTION_VERSION, "lastLoginAt": now},
-         "$setOnInsert": {"target_percentage": 75, "notifications_enabled": False, "custom_target_date": default_exam_date.isoformat()}},
+         "$setOnInsert": {"target_percentage": 75, "notifications_enabled": False, "custom_target_date": default_exam_date.isoformat() if default_exam_date else None}},
         upsert=True,
     )
     save_session(entry["username"], session)
@@ -346,7 +346,7 @@ def get_settings(student_id: str, user=Depends(verify_token)):
 
     return {
         **prefs,
-        "exam_date": prefs["exam_date"].isoformat(),
+        "exam_date": prefs["exam_date"].isoformat() if prefs["exam_date"] else None,
         "exam_year": calendar.get("academic_year") if calendar else now_date().year,
         "custom_adjustments_used": used,
         "custom_adjustments_limit": MAX_ADJUSTMENTS,
@@ -466,7 +466,7 @@ def simulate(student_id: str, data: SimulationRequest, user=Depends(verify_token
     start = datetime.combine(data.from_date, datetime.min.time())
     classes = future_class_instances(
         slots, start, data.to_date,
-        blocked_dates=events["all_blocked"],
+        calendar=calendar,
         timetable_overrides=events.get("timetable_overrides"),
     )
     selected_attend, selected_bunk = set(data.attend_class_ids), set(data.bunk_class_ids)

@@ -42,15 +42,17 @@ def attendance_window_metrics(conducted, present, future_classes, target=75):
     """Attendance decisions for a fixed future window (today through exam date)."""
     total = conducted + future_classes
     if total == 0:
-        return {"safe_skips": 0, "required_attendance": 0, "after_attending_all": 0, "target_reachable": True}
-    required = math.ceil((target / 100) * total - present)
-    required = max(0, required)
-    target_reachable = required <= future_classes
-    required_in_window = min(required, future_classes)
-    safe_skips = max(0, future_classes - required_in_window) if target_reachable else 0
+        return {"safe_skips": 0, "required_attendance": 0, "shortfall": 0, "needed_present": 0, "after_attending_all": 0, "target_reachable": True}
+    needed_present = (3 * total + 3) // 4
+    must_attend = max(0, needed_present - present)
+    target_reachable = must_attend <= future_classes
+    safe_skips = (future_classes - must_attend) if target_reachable else 0
+    shortfall = (must_attend - future_classes) if not target_reachable else 0
     return {
         "safe_skips": safe_skips,
-        "required_attendance": required_in_window,
+        "required_attendance": must_attend,
+        "shortfall": shortfall,
+        "needed_present": needed_present,
         "after_attending_all": round(100 * (present + future_classes) / total, 2),
         "target_reachable": target_reachable,
     }
@@ -86,3 +88,4 @@ def subject_warnings(planner_data, target_percentage=75):
         if data["current_percentage"] < target_percentage:
             warnings.append({"subject": subject, "percentage": data["current_percentage"], "message": f"{subject} is below {target_percentage}%"})
     return warnings
+

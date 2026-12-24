@@ -1,8 +1,9 @@
 import os
+import logging
 from datetime import date, datetime, timedelta, timezone
 
 from app.config.database import get_database
-from .calculator import attendance_metrics
+from .calculator import attendance_metrics, attendance_window_metrics
 from .planner_db import save_planner_result
 from .prediction import future_class_instances
 from .calendar_service import (
@@ -15,6 +16,8 @@ from .calendar_service import (
     now_date,
     DEFAULT_CAMPUS,
 )
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_TARGET = 75
 
@@ -38,11 +41,20 @@ def get_student_context(student_id):
     if year is None and batch is not None:
         year = get_student_year_from_batch(batch)
 
+    target_percentage = user.get("target_percentage")
+    if target_percentage is None:
+        logger.warning(
+            "No target_percentage stored for student %s; falling back to hardcoded default %s",
+            student_id,
+            DEFAULT_TARGET,
+        )
+        target_percentage = DEFAULT_TARGET
+
     return {
         "batch": batch,
         "year": year,
         "campus": campus,
-        "target_percentage": user.get("target_percentage", DEFAULT_TARGET),
+        "target_percentage": target_percentage,
         "exam_date": user.get("exam_date"),
         "notifications_enabled": user.get("notifications_enabled", False),
         "target_type": user.get("target_type", "custom"),
@@ -95,8 +107,13 @@ def build_plan_from_database(student_id):
                 custom_date = datetime.strptime(custom_date, "%Y-%m-%d").date()
             target_type = "auto"
         else:
-            # No calendar found for this batch - use default Nov 6
-            custom_date = date(now_date().year, 11, 6)
+            # No calendar found for this batch; no hardcoded fallback.
+            logger.warning(
+                "No academic calendar found for batch %s year %s; target date unset",
+                ctx["batch"],
+                ctx["year"],
+            )
+            custom_date = None
             target_type = "auto"
     else:
         target_type = "custom"
@@ -108,11 +125,13 @@ def build_plan_from_database(student_id):
     slots = list(db.timetable_slots.find({"student_id": student_id}, {"_id": 0, "student_id": 0}))
 
     # Generate calendar-aware future instances from TODAY to exam date
+    _today = now_date()
+    _snapshot = datetime.combine(_today, datetime.min.time().replace(hour=23, minute=59, second=59))
     instances = future_class_instances(
         slots,
-        datetime.now(),
+        _snapshot,
         target_date,
-        blocked_dates=events["all_blocked"],
+        calendar=calendar,
         timetable_overrides=events.get("timetable_overrides"),
     )
 
@@ -124,30 +143,34 @@ def build_plan_from_database(student_id):
     # Build per-subject planner
     planner, warnings = {}, []
     for subject in subjects:
-        metric = attendance_metrics(subject["totalClasses"], subject["presentClasses"], ctx["target_percentage"])
         code = subject["subjectCode"]
+        f = future.get(code, 0)
+        metric = attendance_window_metrics(subject["totalClasses"], subject["presentClasses"], f, ctx["target_percentage"])
         planner[subject["subjectName"]] = {
             "course_code": code,
             "conducted": subject["totalClasses"],
             "present": subject["presentClasses"],
             "absent": subject["absentClasses"],
-            "current_percentage": metric["percentage"],
-            "future_classes": future.get(code, 0),
-            "safe_skips": metric["safe_bunks"],
-            "required_attendance": metric["classes_required_to_target"],
+            "current_percentage": round(100 * subject["presentClasses"] / subject["totalClasses"], 2) if subject["totalClasses"] else 0.0,
+            "future_classes": f,
+            "safe_skips": metric["safe_skips"],
+            "required_attendance": metric["required_attendance"],
+            "canReach": metric["target_reachable"],
+            "shortfall": metric["shortfall"],
+            "maxFinalPct": metric["after_attending_all"],
         }
-        if metric["percentage"] < ctx["target_percentage"]:
+        if subject["totalClasses"] and (100 * subject["presentClasses"] / subject["totalClasses"]) < ctx["target_percentage"]:
             warnings.append({
                 "subject": subject["subjectName"],
-                "percentage": metric["percentage"],
+                "percentage": round(100 * subject["presentClasses"] / subject["totalClasses"], 2),
                 "message": f"{subject['subjectName']} is below {ctx['target_percentage']}%",
             })
 
     # Overall metrics
     total = sum(x["totalClasses"] for x in subjects)
     present = sum(x["presentClasses"] for x in subjects)
-    metric = attendance_metrics(total, present, ctx["target_percentage"])
     future_total = len(instances)
+    metric = attendance_window_metrics(total, present, future_total, ctx["target_percentage"])
     after = round(100 * (present + future_total) / (total + future_total), 2) if total + future_total else 0
 
     # Compile blocked dates info for transparency
@@ -155,16 +178,16 @@ def build_plan_from_database(student_id):
 
     result = {
         "overall": {
-            "current_percentage": metric["percentage"],
+            "current_percentage": round(100 * present / total, 2) if total else 0.0,
             "total_classes": total,
             "present_classes": present,
             "absent_classes": total - present,
             "future_classes": future_total,
-            "after_attending_all": after,
-            "can_skip": metric["safe_bunks"],
-            "need_to_attend": metric["classes_required_to_target"],
+            "after_attending_all": metric["after_attending_all"],
+            "can_skip": metric["safe_skips"],
+            "need_to_attend": metric["required_attendance"],
             "target_percentage": ctx["target_percentage"],
-            "target_reachable_in_window": after >= ctx["target_percentage"],
+            "target_reachable_in_window": metric["target_reachable"],
         },
         "warnings": warnings,
         "subjects": planner,
@@ -183,3 +206,8 @@ def build_plan_from_database(student_id):
 
     save_planner_result(student_id, result)
     return result
+
+
+
+
+

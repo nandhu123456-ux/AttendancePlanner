@@ -30,6 +30,7 @@ class PortalParsingTests(unittest.TestCase):
             "__VIEWSTATEGENERATOR": "x",
             "__EVENTVALIDATION": "x",
             "hiddenCsrfToken": "x",
+            "captchaId": "test-captcha-id",
         }), session)
         self.assertEqual(session.get.call_count, 5)
 

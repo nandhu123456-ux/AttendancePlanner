@@ -1,0 +1,142 @@
+    session: requests.Session,
+    username: str,
+    password: str,
+    captcha_text: str,
+    form_fields: dict,
+) -> requests.Session:
+    """
+    Submit credentials + captchaId + CAPTCHA text using the same session
+    that fetched the login page and CAPTCHA.
+    """
+    try:
+        payload = {
+            "__EVENTTARGET": "",
+            "__EVENTARGUMENT": "",
+            "__VIEWSTATE": form_fields["__VIEWSTATE"],
+            "__VIEWSTATEGENERATOR": form_fields["__VIEWSTATEGENERATOR"],
+            "__VIEWSTATEENCRYPTED": "",
+            "__EVENTVALIDATION": form_fields["__EVENTVALIDATION"],
+            "hiddenCsrfToken": form_fields["hiddenCsrfToken"],
+
+            # IMPORTANT: send the ID extracted from the same login GET.
+            "captchaId": form_fields["captchaId"],
+
+            "txtusername": username,
+            "password": password,
+            "txtCaptchaInput": captcha_text.replace(" ", ""),
+            "Submit": "LOGIN",
+        }
+
+        print("\n[DEBUG] ===== LOGIN POST START =====")
+        print(f"[DEBUG] URL        : {LOGIN_URL}")
+        print(f"[DEBUG] Username   : {username}")
+        print(f"[DEBUG] CAPTCHA ID : {form_fields['captchaId']}")
+        print(f"[DEBUG] CAPTCHA   : {captcha_text!r}")
+        print("[DEBUG] Password   : <hidden>")
+
+        response = session.post(
+            LOGIN_URL,
+            data=payload,
+            headers=_headers(
+                **{
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": "https://login.gitam.edu",
+                    "Referer": LOGIN_URL,
+                }
+            ),
+            allow_redirects=False,
+            timeout=TIMEOUT,
+        )
+
+        location = response.headers.get("Location")
+
+        print(f"[DEBUG] HTTP status: {response.status_code}")
+        print(f"[DEBUG] Location   : {location or '<none>'}")
+        print(f"[DEBUG] Response URL: {response.url}")
+        print("[DEBUG] ===== LOGIN POST END =====")
+
+        logger.info(
+            "COMPLETE: status=%s redirect=%s captcha_id=%s",
+            response.status_code,
+            bool(location),
+            form_fields["captchaId"],
+        )
+
+        if not location:
+            print("[DEBUG] ❌ LOGIN FAILED")
+            print("[DEBUG] Reason: no redirect was returned.")
+            print("[DEBUG] This usually means username/password/CAPTCHA was rejected.")
+            print("[DEBUG] A fresh /Login.aspx CAPTCHA will be requested before retry.")
+            # Treat the attempt as failed. Do NOT reuse the old CAPTCHA.
+            raise InvalidCredentials(
+                "Invalid student ID, password, or CAPTCHA."
+            )
+
+        redirect = urljoin(LOGIN_URL, location)
+
+        redirect_response = session.get(
+            redirect,
+            headers=_headers(Referer=LOGIN_URL),
+            allow_redirects=True,
+            timeout=TIMEOUT,
+        )
+
+        home = session.get(
+            GSTUDENT_HOME_URL,
+            headers=_headers(Referer=redirect_response.url),
+            allow_redirects=True,
+            timeout=TIMEOUT,
+        )
+
+        if "login.gitam.edu" in home.url.lower():
+            raise InvalidCredentials(
+                "Portal login failed. Please check the credentials and CAPTCHA."
+            )
+
+        sso_page = session.get(
+            NEW_GLEARN_URL,
+            headers=_headers(
+                **{
+                    "Accept": "*/*",
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Referer": GSTUDENT_HOME_URL,
+                }
+            ),
+            allow_redirects=False,
+            timeout=TIMEOUT,
+        )
+
+        match = re.search(
+            r"window\.location\.href\s*=\s*['\"]([^'\"]+)['\"]",
+            sso_page.text,
+        )
+
+        if not match:
+            raise PortalError(
+                "GLearn SSO could not be started. Please try again later."
+            )
+
+        sso = session.get(
+            urljoin(NEW_GLEARN_URL, match.group(1)),
+            headers=_headers(Referer=GSTUDENT_HOME_URL),
+            allow_redirects=True,
+            timeout=TIMEOUT,
+        )
+
+        if "glearn.gitam.edu" not in sso.url.lower():
+            raise PortalError("GLearn SSO was not accepted.")
+
+        dashboard = session.get(
+            f"{GLEARN}/student/std_dashboard_main",
+            headers=_headers(Referer=sso.url),
+            allow_redirects=True,
+            timeout=TIMEOUT,
+        )
+
+        if "std_dashboard_main" not in dashboard.url:
+            print("[DEBUG] ❌ LOGIN FAILED: GLearn dashboard was not authenticated.")
+            raise PortalError("GLearn dashboard is not authenticated.")
+
+        print("[DEBUG] ✅ LOGIN SUCCESS")
+        print(f"[DEBUG] Final dashboard URL: {dashboard.url}")
+

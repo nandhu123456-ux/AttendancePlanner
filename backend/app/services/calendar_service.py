@@ -9,10 +9,13 @@ Provides reusable functions to:
 """
 import os
 import re
+import logging
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from app.config.database import get_database
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEZONE = os.getenv("PLANNER_TIMEZONE", "Asia/Kolkata")
 DEFAULT_CAMPUS = os.getenv("PLANNER_CAMPUS", "BLR")
@@ -27,7 +30,7 @@ def now_date() -> date:
     return datetime.now(_tz()).date()
 
 
-def get_applicable_academic_calendar(student_year: int | None = None, student_batch: int | None = None, semester_type: str = "ODD") -> dict | None:
+def get_applicable_academic_calendar(student_year: int | None = None, student_batch: int | None = None) -> dict | None:
     """Select the correct academic calendar document from MongoDB.
 
     Calendars store applicable criteria as flat arrays:
@@ -37,39 +40,42 @@ def get_applicable_academic_calendar(student_year: int | None = None, student_ba
     A legacy document shape uses ``applicable_years`` as an array of objects with
     ``admission_year`` / ``study_year`` fields; both shapes are matched here.
 
+    The query filters only by ``applicable_batches`` / ``applicable_years`` — it
+    does NOT filter by ``semester_type``. The matched document's own
+    ``semester_type`` field is returned to the caller for display.
+
     Selection priority:
     1. Match by batch in ``applicable_batches``.
     2. Match by study year in ``applicable_years``.
-    3. Fall back to the most recent ODD calendar.
+    3. Fall back to the most recent calendar.
     """
     db = get_database()
     collection = db.academic_calendars
-    query = {"semester_type": semester_type}
 
     # 1. By admission batch (flat ``applicable_batches`` array; batch may be int or str).
     if student_batch is not None:
         batch_values = [student_batch, str(student_batch)]
-        calendar = collection.find_one({**query, "applicable_batches": {"$in": batch_values}})
+        calendar = collection.find_one({"applicable_batches": {"$in": batch_values}})
         if calendar:
             return calendar
         # Legacy object shape.
-        calendar = collection.find_one({**query, "applicable_years.admission_year": str(student_batch)})
+        calendar = collection.find_one({"applicable_years.admission_year": str(student_batch)})
         if calendar:
             return calendar
 
     # 2. By study year (flat ``applicable_years`` array of ints).
     if student_year is not None:
         year_values = [student_year, str(student_year)]
-        calendar = collection.find_one({**query, "applicable_years": {"$in": year_values}})
+        calendar = collection.find_one({"applicable_years": {"$in": year_values}})
         if calendar:
             return calendar
         # Legacy object shape.
-        calendar = collection.find_one({**query, "applicable_years.study_year": student_year})
+        calendar = collection.find_one({"applicable_years.study_year": student_year})
         if calendar:
             return calendar
 
-    # 3. Fallback: most recent ODD calendar
-    return collection.find_one(query, sort=[("academic_year", -1)])
+    # 3. Fallback: most recent calendar (no semester_type restriction)
+    return collection.find_one({}, sort=[("academic_year", -1)])
 
 
 def _event_applies_to_campus(event, campus: str) -> bool:
@@ -275,19 +281,11 @@ def validate_planner_date(custom_date: date, events: dict, current_date: date | 
     if current_date is None:
         current_date = now_date()
 
-    # Use sessional_2 end date as max (last exam date), fallback to classwork end
-    max_date = None
-    s2_range = events.get("sessional_2_range")
-    if s2_range and s2_range[1]:
-        max_date = s2_range[1]
-    if max_date is None:
-        classwork_range = events.get("classwork_range")
-        if classwork_range and classwork_range[1]:
-            max_date = classwork_range[1]
+    # Use the latest calendar end date (sessional_2 end or classwork end) as max.
+    candidates = _calendar_end_candidates(events)
+    max_date = max(candidates) if candidates else None
 
-    # Convert string to date if needed
-    if isinstance(max_date, str):
-        max_date = datetime.strptime(max_date, "%Y-%m-%d").date()
+    # Convert is unnecessary: candidates are already date objects.
 
     if custom_date < current_date:
         return {
@@ -352,79 +350,67 @@ def resolve_target_date(events: dict, target_type: str = "auto", custom_date: da
             "valid": True,
             "message": f"Targeting {upcoming.replace('_', '-').upper()} (ends {end_date.isoformat() if end_date else 'unknown'}).",
             "min_date": current_date.isoformat(),
-            "max_date": events.get("sessional_2_range", (None, None))[1].isoformat() if events.get("sessional_2_range") and events.get("sessional_2_range")[1] else None,
+            "max_date": max(_calendar_end_candidates(events)).isoformat() if _calendar_end_candidates(events) else None,
         },
     }
+
+
+def _calendar_end_candidates(events: dict) -> list:
+    """Collect candidate semester-end dates from calendar events.
+
+    Returns a list of date objects (sessional_2 end, classwork end) that are
+    present in the calendar, without any hardcoded fallback.
+    """
+    candidates = []
+    for rng_key in ("sessional_2_range", "classwork_range"):
+        rng = events.get(rng_key)
+        if rng and rng[1]:
+            value = rng[1]
+            if isinstance(value, str):
+                try:
+                    value = datetime.strptime(value, "%Y-%m-%d").date()
+                except ValueError:
+                    continue
+            elif isinstance(value, datetime):
+                value = value.date()
+            if isinstance(value, date):
+                candidates.append(value)
+    return candidates
 
 
 def get_default_exam_end_date(student_batch: int | None = None, student_year: int | None = None, campus: str = DEFAULT_CAMPUS) -> date:
     """Get the default exam end date from the academic calendar.
 
-    Priority:
-    1. End of sessional_2 (last exam date)
-    2. Classwork end date (last working day)
-    3. November 6 of the current year (fallback)
-
-    Args:
-        student_batch: Admission batch year
-        student_year: Current study year
-        campus: Campus code (default BLR)
-
-    Returns:
-        The exam end date, or November 6 of current year as fallback.
+    Uses the latest available calendar end date (sessional_2 end or classwork
+    end) so the default is never a date that has already passed when a later
+    classwork end exists. Returns None when the calendar has no usable end date.
     """
     calendar = get_applicable_academic_calendar(student_year=student_year, student_batch=student_batch)
     if not calendar:
-        return date(now_date().year, 11, 6)
+        return None
 
     events = get_applicable_calendar_events(calendar, campus)
 
-    # Priority 1: End of sessional_2 (last exam)
-    s2_range = events.get("sessional_2_range")
-    if s2_range and s2_range[1]:
-        end_date = s2_range[1]
-        if isinstance(end_date, str):
-            end_date = datetime.strptime(end_date, "%Y-%m-%d").date()
-        return end_date
+    candidates = _calendar_end_candidates(events)
+    if candidates:
+        return max(candidates)
 
-    # Priority 2: Classwork end date (last working day)
-    classwork_range = events.get("classwork_range")
-    if classwork_range and classwork_range[1]:
-        end_date = classwork_range[1]
-        if isinstance(end_date, str):
-            end_date = datetime.strptime(end_date, "%Y-%m-%d").date()
-        return end_date
-
-    # Priority 3: November 6 fallback
-    return date(now_date().year, 11, 6)
+    # No calendar end date available at all.
+    return None
 
 
 def get_date_picker_range(events: dict, current_date: date | None = None) -> dict:
     """Get the min/max dates for the frontend date picker.
 
     Min: today
-    Max: sessional_2 end date (last exam), or classwork end date, or November 6 fallback
+    Max: the latest calendar end date (sessional_2 end or classwork end), or
+    None when the calendar has no usable end date.
     """
     if current_date is None:
         current_date = now_date()
 
-    # Use sessional_2 end date as max (last exam date), fallback to classwork end
-    max_date = None
-    s2_range = events.get("sessional_2_range")
-    if s2_range and s2_range[1]:
-        max_date = s2_range[1]
-    if max_date is None:
-        classwork_range = events.get("classwork_range")
-        if classwork_range and classwork_range[1]:
-            max_date = classwork_range[1]
-
-    # Convert string to date if needed
-    if isinstance(max_date, str):
-        max_date = datetime.strptime(max_date, "%Y-%m-%d").date()
-
-    # Fallback: if no calendar data found, use November 6
-    if max_date is None:
-        max_date = date(now_date().year, 11, 6)
+    candidates = _calendar_end_candidates(events)
+    max_date = max(candidates) if candidates else None
 
     return {
         "min_date": current_date.isoformat(),
@@ -435,7 +421,7 @@ def get_date_picker_range(events: dict, current_date: date | None = None) -> dic
 def get_student_year_from_batch(batch: int | None, current_year: int | None = None) -> int | None:
     """Map admission batch to current academic year.
 
-    For ODD semester 2026-2027:
+    For 2026-2027:
     - 2026 batch -> 1st year
     - 2025 batch -> 2nd year
     - 2024 batch -> 3rd year

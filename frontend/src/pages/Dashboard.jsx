@@ -56,7 +56,7 @@ export default function Dashboard() {
         {calInfo.sessional && (
           <p className="sessional-badge">
             {calInfo.academic_year && (
-              <span className="academic-year-badge">{calInfo.academic_year} ({calInfo.semester_type || "ODD"})</span>
+              <span className="academic-year-badge">{calInfo.academic_year} ({calInfo.semester_type})</span>
             )}
             <span>Targeting {calInfo.sessional.replace("_", "-").toUpperCase()}</span>
             {calInfo.sessional_end ? ` · ends ${calInfo.sessional_end}` : ""}

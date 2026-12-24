@@ -8,12 +8,12 @@ import logging
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import unquote, urljoin, urlparse, parse_qs, urlparse, parse_qs
+from urllib.parse import unquote, urljoin, urlparse, parse_qs
+
 import requests
 from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
-
 
 
 LOGIN_URL = "https://login.gitam.edu/Login.aspx"
@@ -25,11 +25,6 @@ TIMEOUT = 30
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/150.0.0.0 Safari/537.36"
 HTML_ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
 
-# Local testing convenience. Replace with your own values.
-# Do not commit real credentials to a public repository.
-USERNAME = "YOUR_USERNAME"
-PASSWORD = "YOUR_PASSWORD"
-
 # CAPTCHA is kept in memory as a base64 data URL; no captcha image file is written.
 
 
@@ -39,6 +34,7 @@ class PortalError(RuntimeError):
 
 class InvalidCredentials(PortalError):
     pass
+
 
 @dataclass
 class PortalData:
@@ -291,20 +287,16 @@ def _show_captcha_and_get_text(
         ) from exc
 
 
-
-def init_captcha_session(
-    username: str = USERNAME,
-    password: str = PASSWORD,
-):
+def init_captcha_session(username: str | None = None, password: str | None = None):
     """
     Create one requests.Session and obtain a fresh login form + CAPTCHA.
+
+    username/password are only logged (never sent in this step); they are
+    submitted later in complete_login() together with the CAPTCHA text.
 
     Returns:
         (captcha_data_url, session, form_fields)
     """
-    # Keep these arguments for a simple calling interface; password is never logged.
-    _ = username, password
-
     session = requests.Session()
 
     try:
@@ -312,7 +304,7 @@ def init_captcha_session(
 
         logger.info(
             "INIT: user=%s session=%s captcha_id=%s",
-            username,
+            username or "<not provided>",
             id(session),
             form_fields["captchaId"],
         )
@@ -359,7 +351,6 @@ def complete_login(
         print(f"[DEBUG] URL        : {LOGIN_URL}")
         print(f"[DEBUG] Username   : {username}")
         print(f"[DEBUG] CAPTCHA ID : {form_fields['captchaId']}")
-        print(f"[DEBUG] CAPTCHA   : {captcha_text!r}")
         print("[DEBUG] Password   : <hidden>")
 
         response = session.post(
@@ -395,6 +386,41 @@ def complete_login(
             print("[DEBUG] Reason: no redirect was returned.")
             print("[DEBUG] This usually means username/password/CAPTCHA was rejected.")
             print("[DEBUG] A fresh /Login.aspx CAPTCHA will be requested before retry.")
+            # Inspect response body for portal error messages
+            try:
+                soup_err = BeautifulSoup(response.text, "html.parser")
+                # Look for common ASP.NET/portal error messages
+                error_divs = soup_err.find_all(["span", "div", "label"], id=re.compile(r"lbl|error|msg|Message", re.I))
+                error_msgs = []
+                for d in error_divs:
+                    txt = d.get_text(strip=True)
+                    if txt and len(txt) < 200:
+                        error_msgs.append(txt)
+                # Also look for script or general error text
+                if not error_msgs:
+                    body_text = soup_err.get_text()[:500]
+                    # Look for common error patterns
+                    patterns = [
+                        r"Invalid\s+(captcha|verification|code)",
+                        r"CAPTCHA.*incorrect",
+                        r"Wrong.*captcha",
+                        r"Session.*expired",
+                        r"Form.*expired",
+                        r"ViewState.*invalid",
+                        r"Account.*locked",
+                        r"Maximum.*attempts",
+                        r"Login.*failed",
+                        r"Incorrect.*username|password",
+                    ]
+                    for p in patterns:
+                        m = re.search(p, body_text, re.I)
+                        if m:
+                            error_msgs.append(m.group(0))
+                            break
+                if error_msgs:
+                    logger.warning("COMPLETE: Portal returned errors: %s", "; ".join(error_msgs))
+            except Exception as e:
+                logger.debug("Failed to parse error body: %s", e)
             # Treat the attempt as failed. Do NOT reuse the old CAPTCHA.
             raise InvalidCredentials(
                 "Invalid student ID, password, or CAPTCHA."
@@ -476,13 +502,9 @@ def complete_login(
         ) from exc
 
 
-def login_with_predefined_credentials(
-    username: str = USERNAME,
-    password: str = PASSWORD,
-    max_attempts: int = 3,
-) -> requests.Session:
+def login_with_predefined_credentials(username: str, password: str, max_attempts: int = 3) -> requests.Session:
     """
-    Uses predefined username/password with MANUAL CAPTCHA.
+    Log in using the given username/password with a MANUAL CAPTCHA.
 
     CAPTCHA handling:
       GET /Login.aspx
@@ -493,15 +515,10 @@ def login_with_predefined_credentials(
       -> submit captchaId + CAPTCHA text + credentials
       -> on failure, GET /Login.aspx again for a fresh CAPTCHA/form state
     """
-    if username == "YOUR_USERNAME" or password == "YOUR_PASSWORD":
-        raise PortalError(
-            "Set USERNAME and PASSWORD at the top of the script first."
-        )
+    if not username or not password:
+        raise PortalError("Username and password are required.")
 
-    captcha_data_url, session, form_fields = init_captcha_session(
-        username,
-        password,
-    )
+    captcha_data_url, session, form_fields = init_captcha_session(username, password)
 
     for attempt in range(1, max_attempts + 1):
         print("\n" + "=" * 60)
@@ -548,12 +565,8 @@ def login_with_predefined_credentials(
     raise PortalError("Login failed.")
 
 
-
-def attempt_relogin(
-    username: str = USERNAME,
-    password: str = PASSWORD,
-) -> requests.Session:
-    """Re-login using predefined credentials and a manually entered CAPTCHA."""
+def attempt_relogin(username: str, password: str) -> requests.Session:
+    """Re-login using the given credentials and a manually entered CAPTCHA."""
     return login_with_predefined_credentials(username, password)
 
 
@@ -686,11 +699,10 @@ def parse_attendance_html(html: str) -> list[dict]:
                     break
             if present is not None:
                 break
-        if present is None:          # fallback: two largest integers (present <= total)
-            present_c = max(ints)
-            total_c = max(v for v in ints if v >= (min(ints))) if ints else present_c
-            present = ints[-2] if len(ints) >= 2 else present_c
-            total = present_c if present_c >= present else present
+        if present is None:
+            # Fallback: present = second-largest integer, total = largest integer.
+            present = ints[-2] if len(ints) >= 2 else ints[-1]
+            total = ints[-1]
         present = min(present, total)
 
         percentage = round(100 * present / total, 2) if total else 0.0
@@ -834,7 +846,6 @@ def _refresh_glearn_session(session: requests.Session) -> requests.Session:
         raise PortalError("The college portal is temporarily unavailable while refreshing the GLearn session.") from exc
 
 
-
 def fetch_current_data(session: requests.Session) -> PortalData:
     step = "dashboard"
     try:
@@ -873,9 +884,11 @@ def fetch_current_data(session: requests.Session) -> PortalData:
             try:
                 subjects = parse_subjects(response.json())
                 break
-            except (ValueError, json.JSONDecodeError) as _jerr:
+            except (ValueError, json.JSONDecodeError, PortalError) as _jerr:
                 if _att_attempt == 0:
-                    # Likely bounced to the My-GITAM login page; re-mint the GLearn SSO and retry once.
+                    # Likely bounced to the My-GITAM login page (non-JSON body) or
+                    # the JSON was not a list (PortalError). Re-mint the GLearn SSO
+                    # and retry once.
                     _refresh_glearn_session(session)
                 else:
                     # The JSON endpoint is unreliable here; parse the attendance table the report
@@ -1373,11 +1386,9 @@ if __name__ == "__main__":
 
     try:
         print("[PROJECT] Starting login...")
-        session = login_with_predefined_credentials(
-            USERNAME,
-            PASSWORD,
-            max_attempts=3,
-        )
+        username = input("Enter GITAM student ID: ").strip()
+        password = input("Enter password: ").strip()
+        session = login_with_predefined_credentials(username, password, max_attempts=3)
 
         print("[PROJECT] ✅ Authentication completed.")
         project_menu(session)
@@ -1393,4 +1404,3 @@ if __name__ == "__main__":
 
     except KeyboardInterrupt:
         print("\n\n[PROJECT] Stopped by user.")
-

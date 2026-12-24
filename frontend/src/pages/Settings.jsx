@@ -103,7 +103,7 @@ export default function Settings() {
               <span className="fact-label">Academic year</span>
               <span className="fact-value">
                 {calendarInfo.academic_year
-                  ? `${calendarInfo.academic_year} · ${calendarInfo.semester_type || "ODD"}`
+                  ? `${calendarInfo.academic_year} · ${calendarInfo.semester_type}`
                   : "No academic calendar loaded."}
               </span>
             </div>

@@ -112,9 +112,18 @@ export default function Login() {
   };
 
   // Handle password change - CRITICAL: do NOT reset CAPTCHA on password keystrokes
-  const handlePasswordChange = (e) => {
-    setPassword(e.target.value);
-  };
+ const handlePasswordChange = (e) => {
+  setPassword(e.target.value);
+
+  // Invalidate the CAPTCHA session if credentials have already been fetched.
+  if (captchaFetched.current) {
+    setCaptchaImage(null);
+    setCaptcha("");
+    setToken(null);
+    captchaFetched.current = false;
+    credsRef.current = { username: "", password: "" };
+  }
+};
 
   const handleLogin = async (e) => {
     e.preventDefault();

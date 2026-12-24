@@ -1,13 +1,21 @@
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from .calendar_utils import is_class_day
 
-def future_class_instances(slots, start: datetime | None, end_date: date | None, timezone_name="Asia/Kolkata", blocked_dates: set | None = None, timetable_overrides: list | None = None):
+
+def future_class_instances(slots, start: datetime | None, end_date: date | None, timezone_name="Asia/Kolkata", calendar: dict | None = None, blocked_dates: set | None = None, timetable_overrides: list | None = None):
     """Expand weekly slots into concrete class instances between start and end_date.
 
-    Calendar-aware: skips dates blocked by the academic calendar.
+    Calendar-aware: skips dates that are not class days per the academic
+    calendar (semester_break, exams, non_instructional_days, holidays).
     Supports timetable overrides (e.g., 'Monday timetable on X date').
     A class at or before the current time is not counted as future.
+
+    When ``calendar`` is provided, ``is_class_day`` is used for date
+    exclusion and ``blocked_dates`` is ignored. When ``calendar`` is not
+    provided, the legacy ``blocked_dates`` set is used for backward
+    compatibility.
     """
     tz = ZoneInfo(timezone_name)
     now = start or datetime.now(tz)
@@ -35,8 +43,12 @@ def future_class_instances(slots, start: datetime | None, end_date: date | None,
     for offset in range(total_days):
         class_date = now.date() + timedelta(days=offset)
 
-        # Skip blocked dates
-        if class_date in blocked:
+        # Skip non-class days: calendar-driven exclusion takes priority,
+        # legacy blocked_dates set used only when no calendar is supplied.
+        if calendar is not None:
+            if not is_class_day(class_date, calendar):
+                continue
+        elif class_date in blocked:
             continue
 
         # Determine effective day of week for this date
@@ -75,16 +87,17 @@ def future_class_instances(slots, start: datetime | None, end_date: date | None,
     return sorted(instances, key=lambda item: (item["date"], item["startTime"], item["subjectCode"]))
 
 
-def predict_future_classes(timetable, current_datetime, end_date, blocked_dates: set | None = None, timetable_overrides: list | None = None):
+def predict_future_classes(timetable, current_datetime, end_date, calendar: dict | None = None, blocked_dates: set | None = None, timetable_overrides: list | None = None):
     """Compatibility helper returning a per-subject count.
 
-    Calendar-aware: accepts blocked_dates and timetable_overrides.
+    Calendar-aware: accepts calendar (preferred) or blocked_dates and
+    timetable_overrides.
     """
     slots = timetable if isinstance(timetable, list) else [
         {"dayOfWeek": lesson["day"], "startTime": lesson["start_time"], "endTime": lesson.get("end_time"), "subjectCode": code, "subjectName": course.get("subject")}
         for code, course in timetable.items() for lesson in course.get("classes", [])
     ]
     counts = {}
-    for item in future_class_instances(slots, current_datetime, end_date, blocked_dates=blocked_dates, timetable_overrides=timetable_overrides):
+    for item in future_class_instances(slots, current_datetime, end_date, calendar=calendar, blocked_dates=blocked_dates, timetable_overrides=timetable_overrides):
         counts[item["subjectCode"]] = counts.get(item["subjectCode"], 0) + 1
     return counts

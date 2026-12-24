@@ -9,17 +9,29 @@ API.interceptors.request.use((config) => {
   if (token) config.headers.Authorization = `Bearer ${token}`;
   return config;
 });
-API.interceptors.response.use((response) => response, (error) => {
-  if (error.response?.status === 401) {
-    localStorage.removeItem("token");
-    localStorage.removeItem("student_id");
-  }
-  return Promise.reject(error);
-});
+API.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const status = error.response?.status;
+    const url = error.config?.url || "";
 
-export const loginInit = (credentials) => API.post("/login/init", credentials);
-export const loginComplete = (data) => API.post("/login/complete", data);
-export const refreshCaptcha = (data) => API.post("/login/refresh-captcha", data);
+    const isLoginRequest =
+      url.includes("/api/login/init") ||
+      url.includes("/api/login/complete") ||
+      url.includes("/api/captcha/refresh");
+
+    if (status === 401 && !isLoginRequest) {
+      localStorage.removeItem("token");
+      localStorage.removeItem("student_id");
+    }
+
+    return Promise.reject(error);
+  }
+);
+
+export const loginInit = (credentials) => API.post("/api/login/init", credentials);
+export const loginComplete = (data) => API.post("/api/login/complete", data);
+export const refreshCaptcha = (data) => API.post("/api/captcha/refresh", data);
 export const getPlanner = (studentId) => API.get(`/planner/${studentId}`);
 export const getHistory = (studentId) => API.get(`/history/${studentId}`);
 export const getSettings = (studentId) => API.get(`/settings/${studentId}`);

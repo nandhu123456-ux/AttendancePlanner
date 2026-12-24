@@ -7,6 +7,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.routes import router
+from app.routers import gitam_auth
 from app.config.database import ensure_indexes
 
 # CORS origins come from the CORS_ORIGINS env var (comma-separated list),
@@ -37,6 +38,7 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type"],
 )
 app.include_router(router)
+app.include_router(gitam_auth.router)
 
 
 @app.get("/health")

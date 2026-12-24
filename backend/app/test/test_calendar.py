@@ -20,11 +20,12 @@ from services.calendar_service import (
     _event_applies_to_campus,
     _expand_date_range,
 )
+from services.calendar_utils import is_class_day
 from services.prediction import future_class_instances
 
 
 class StudentYearFromBatchTests(unittest.TestCase):
-    """Test batch-to-year mapping for ODD semester 2026-2027."""
+    """Test batch-to-year mapping for 2026-2027."""
 
     def test_2025_batch_is_2nd_year(self):
         self.assertEqual(get_student_year_from_batch(2025), 2)
@@ -100,7 +101,7 @@ class CalendarEventsTests(unittest.TestCase):
     def setUp(self):
         self.sample_calendar = {
             "academic_year": "2026-2027",
-            "semester_type": "ODD",
+            "semester_type": "EVEN",
             "applicable_years": [2, 3, 4],
             "applicable_batches": [2025, 2024, 2023],
             "holidays": [
